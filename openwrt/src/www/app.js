@@ -2988,6 +2988,16 @@
     else toast('导入完成：新增 ' + added + ' 本，更新 ' + updated + ' 本', 3200);
   }
 
+  /* 扫描进度：显示在上传进度条下面那行文字里；不在上传流程里就用 toast */
+  function showScanPhase(st) {
+    if (!st) return;
+    const text = st.state === 'running' || st.state === 'starting'
+      ? '正在整理书库：' + (st.phase || '准备中') + '（' + (st.elapsed || 0) + 's）'
+      : '';
+    if (el.uploadStatus && !el.uploadProgress.hidden && text)
+      el.uploadStatus.textContent = text;
+  }
+
   /* ================= 上传 / 删除（服务器端） ================= */
 
   const MANAGE_API = 'cgi-ts/manage';
@@ -3026,12 +3036,61 @@
     if (books) await setLibrary(books);
   }
 
-  async function rescanServer() {
-    if (!isAdmin()) { toast('只有管理员可以重新扫描书库'); return; }
+  const SCAN_API = 'cgi-ts/scan';
+  const SCAN_POLL_MS = 2000;
+  const SCAN_MAX_WAIT_MS = 30 * 60 * 1000;   // 兜底：半小时还没完就放弃等待
+
+  /* 扫描已经改成服务端后台任务：
+     以前这里 POST 一次 manage?action=rescan 然后干等，
+     网盘上要几十秒，手机一锁屏 / 切后台请求就被掐断，
+     回来只看到 "XHR request timed out"，书库还是旧的。
+     现在 start 立刻返回，这里轮询 cgi-ts/scan?action=status，
+     断开重连、关页面都不影响后台继续扫。 */
+  async function scanStatus() {
     try {
-      const res = await fetch(MANAGE_API + '?action=rescan', { method: 'POST' });
-      return await res.json();
+      const res = await fetch(SCAN_API + '?action=status', { cache: 'no-store' });
+      const data = await res.json().catch(() => null);
+      return (data && data.ok) ? data : null;
     } catch { return null; }
+  }
+
+  async function waitScan(onPhase) {
+    const t0 = Date.now();
+    let idle = 0;
+
+    while (Date.now() - t0 < SCAN_MAX_WAIT_MS) {
+      const st = await scanStatus();
+
+      if (!st) {
+        // 网络抖动（手机切换 WiFi、路由器忙）不算失败，多给几次机会
+        if (++idle > 15) return { ok: false, error: '无法连接扫描服务' };
+      } else {
+        idle = 0;
+        if (typeof onPhase === 'function') onPhase(st);
+        if (st.state !== 'running' && st.state !== 'starting') return st;
+      }
+
+      await new Promise(r => setTimeout(r, SCAN_POLL_MS));
+    }
+
+    return { ok: false, error: '扫描超时，请到路由器上查看 /tmp/tingshu-scanjob.log' };
+  }
+
+  /* 触发一次后台扫描并等到结束。onPhase 可选，用来在界面上显示进度。 */
+  async function rescanServer(onPhase) {
+    if (!isAdmin()) { toast('只有管理员可以重新扫描书库'); return null; }
+    try {
+      const res = await fetch(SCAN_API + '?action=start', { method: 'POST' });
+      const data = await res.json().catch(() => null);
+      if (!data || !data.ok) {
+        if (data && data.error) toast('扫描启动失败：' + data.error, 3200);
+        return null;
+      }
+      if (typeof onPhase === 'function') onPhase(data);
+      return await waitScan(onPhase);
+    } catch {
+      return null;
+    }
   }
 
   /* 整包上传：如果选中的是一个「装着多本书的大文件夹」，把外层剥掉，
@@ -3124,7 +3183,7 @@
     }
 
     el.uploadStatus.textContent = '正在整理书库…';
-    await rescanServer();
+    await rescanServer(showScanPhase);
     await refreshServerLibrary();
 
     setUploadBusy(false);
@@ -3270,7 +3329,7 @@
     }
 
     el.uploadStatus.textContent = '正在整理书库…';
-    await rescanServer();
+    await rescanServer(showScanPhase);
     await refreshServerLibrary();
 
     setUploadBusy(false);
@@ -3302,7 +3361,7 @@
       }
 
       el.uploadStatus.textContent = '正在整理书库…';
-      await rescanServer();
+      await rescanServer(showScanPhase);
       await refreshServerLibrary();
 
       setUploadBusy(false);

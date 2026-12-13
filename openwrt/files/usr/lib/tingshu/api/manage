@@ -141,10 +141,15 @@ delete)
 	;;
 
 rescan)
-	out=$(TINGSHU_WWW_DIR="$WWW_DIR" /usr/lib/tingshu/scan.sh 2>/dev/null | tail -n 1)
-	books=$(printf '%s' "$out" | sed -n 's/.*"books":\([0-9]*\).*/\1/p')
-	tracks=$(printf '%s' "$out" | sed -n 's/.*"tracks":\([0-9]*\).*/\1/p')
-	ts_ok ",\"books\":${books:-0},\"tracks\":${tracks:-0}"
+	# 兼容老前端的同步调用，但不再阻塞：真正干活的是 scanjob.sh 后台任务，
+	# 这里立刻返回「已提交」，前端接着轮询 cgi-ts/scan?action=status。
+	# 老前端只看 books/tracks 字段，拿不到就当成 0，不会报错。
+	JOB="${TINGSHU_SCANJOB:-/usr/lib/tingshu/scanjob.sh}"
+	res="$("$JOB" start 2>/dev/null)"
+	books=$(printf '%s' "$res" | sed -n 's/.*"books":\([0-9][0-9]*\).*/\1/p')
+	tracks=$(printf '%s' "$res" | sed -n 's/.*"tracks":\([0-9][0-9]*\).*/\1/p')
+	state=$(printf '%s' "$res" | sed -n 's/.*"state":"\([a-z]*\)".*/\1/p')
+	ts_ok ",\"queued\":true,\"state\":\"${state:-running}\",\"books\":${books:-0},\"tracks\":${tracks:-0}"
 	;;
 
 *)

@@ -4,13 +4,15 @@
 		"read": {
 			"uci": [ "tingshu" ],
 			"file": {
-				"/usr/lib/tingshu/scan.sh": [ "exec" ]
+				"/usr/lib/tingshu/scan.sh": [ "exec" ],
+				"/usr/lib/tingshu/scanjob.sh": [ "exec" ]
 			}
 		},
 		"write": {
 			"uci": [ "tingshu" ],
 			"file": {
 				"/usr/lib/tingshu/scan.sh": [ "exec" ],
+				"/usr/lib/tingshu/scanjob.sh": [ "exec" ],
 				"/etc/init.d/tingshu": [ "exec" ]
 			}
 		}

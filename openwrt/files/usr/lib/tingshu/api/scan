@@ -1,0 +1,68 @@
+#!/bin/sh
+#
+# 听书 · 后台扫描任务接口（uhttpd CGI）
+#
+#   POST /cgi-ts/scan?action=start          启动扫描，立刻返回当前状态
+#   POST /cgi-ts/scan?action=stop           取消正在跑的扫描
+#   GET  /cgi-ts/scan?action=status         查询进度（永远返回合法 JSON）
+#   GET  /cgi-ts/scan?action=log&n=40       最近日志
+#
+# 为什么不在 manage 里同步扫：
+#   整库在网盘挂载上要几十秒，浏览器/代理/手机休眠随时会掐断请求，
+#   前端只能看到 "XHR request timed out"。改成后台任务 + 轮询后，
+#   点一下立刻有反馈，关掉页面任务照跑。
+#
+
+. "${TINGSHU_LIB_DIR:-/usr/lib/tingshu}/auth.sh"
+ts_require_admin
+
+JOB="${TINGSHU_SCANJOB:-/usr/lib/tingshu/scanjob.sh}"
+
+action="$(ts_param "${QUERY_STRING:-}" action)"
+[ -n "$action" ] || action=status
+
+case "$action" in
+
+start)
+	# scanjob.sh 输出本身就是合法 JSON；直接透传，避免二次解析出错
+	ts_header
+	"$JOB" start 2>/dev/null || printf '{"ok":false,"error":"扫描任务启动失败"}\n'
+	exit 0
+	;;
+
+stop)
+	ts_header
+	"$JOB" stop 2>/dev/null || printf '{"ok":false,"error":"取消失败"}\n'
+	exit 0
+	;;
+
+status)
+	ts_header
+	"$JOB" status 2>/dev/null || printf '{"ok":false,"error":"无法读取扫描状态"}\n'
+	exit 0
+	;;
+
+log)
+	n="$(ts_param "${QUERY_STRING:-}" n)"
+	ts_is_uint "$n" || n=40
+	[ "$n" -gt 400 ] && n=400
+	ts_header
+	printf '{"ok":true,"log":'
+	"$JOB" log "$n" 2>/dev/null | awk '
+		BEGIN { printf "\"" }
+		{
+			gsub(/\\/, "\\\\")
+			gsub(/"/, "\\\"")
+			gsub(/\t/, "\\t")
+			printf "%s\\n", $0
+		}
+		END { printf "\"" }
+	'
+	printf '}\n'
+	exit 0
+	;;
+
+*)
+	ts_fail 400 "unknown action"
+	;;
+esac
