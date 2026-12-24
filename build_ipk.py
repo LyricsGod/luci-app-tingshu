@@ -280,7 +280,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     version = args.version or read_app_version()
-    out_dir = Path(args.out_dir)
+    # 相对路径要转成绝对路径：交叉编译在 server/ 目录下执行，
+    # 相对 out_dir 会落到 server/ 里而不是仓库根目录。
+    out_dir = Path(args.out_dir).resolve()
 
     sync_web()
     files = collect_files()

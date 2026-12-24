@@ -104,6 +104,14 @@ uci commit tingshu
 控制面（LuCI 用）：`/tmp/tingshu/ctl.sock`（0600），`tingshu-server ctl scan start|stop|status|wait [N]|log [N]`。
 `/usr/lib/tingshu/scanjob.sh` 是分发器：新服务在跑就转发给控制 socket，否则退回 `scanjob-legacy.sh`（原来的后台任务脚本，行为不变）。
 
+LuCI 管理页（`openwrt/htdocs/luci-static/resources/view/tingshu/main.js`）已适配：
+
+- 新增「服务端实现」下拉：`auto` / `go` / `legacy`，并显示当前配置、二进制是否存在、控制 socket 是否在响应；
+- 新增「写盘间隔」「时长计算并发」「扫描并发」「扫描时统计文件信息」四个高级选项；
+- 保留原有的启用/端口/书架目录/扫描/重启；`scanjob.sh` 会自动走新服务或旧脚本。
+
+`test/luci-view-smoke.cjs` 用 mock 的 LuCI 模块验证这些选项、默认值和状态文案（`npm run test:luci`）。
+
 ## 5. 接口对照
 
 **完全兼容**（路径、字段、状态码、JSON 结构都一致，已用自动化测试逐个对比）：
@@ -194,7 +202,7 @@ npm run test:e2e         # 端到端：真实 tingshu-server + 真实 app.js（�
 
 ## 9. 已知限制
 
-1. **网络盘卡死**：Go 无法取消阻塞读，超时的解析 goroutine 会挂在那里。实现上做了限制（单文件超时、连续卡死 2 次就放弃本轮预热），但极端情况下仍可能留下少量挂起 goroutine。
+1. **网络盘卡死**：Go 无法取消阻塞读，超时的解析 goroutine 会挂在那里。实现上做了限制：单文件 5 秒超时、单本书连续卡住 2 个文件就中止本轮并发布已算出的部分结果、连续卡死 2 本书就放弃整轮预热。极端情况下仍可能留下少量挂起 goroutine；实测 Quark 网盘上部分文件会卡在 FUSE 读，整本书算完可能需要几分钟，但客户端能逐步看到已算好的章节。
 2. **目录缓存的时间戳粒度**：目录缓存用「纳秒 mtime + ctime」判断，并且对 2 秒内改过的目录不信任缓存；CIFS 这类粗粒度文件系统上仍有极小概率漏掉同一时间戳内的改动，可以把 `scan_stat_files` 打开并定期重扫。
 3. **`meta` 磁盘上仍是 base64**：为了兼容旧实现没动存储格式，所以**旧格式**的 `meta` 响应仍然有 4MB 量级（gzip 后约 32KB）。网页端已经改用 `meta?format=2` + `/covers/<id>`，安卓端还在用旧格式。
 4. **安卓端已接 v2，但没在本机编译验证**：这台机器没有 JDK / Android SDK，改动只做了人工审查 + 补纯 JVM 单测，没有跑过 Gradle。服务端两种写入都支持，新旧客户端混用没问题。

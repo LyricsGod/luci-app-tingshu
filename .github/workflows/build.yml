@@ -33,6 +33,7 @@ jobs:
       - name: LuCI 页面可加载
         run: |
           node -e "new Function('view','_','E','require', require('fs').readFileSync('openwrt/htdocs/luci-static/resources/view/tingshu/main.js','utf8'))"
+          node test/luci-view-smoke.cjs
           echo "ok  LuCI main.js"
 
       - name: Shell 语法

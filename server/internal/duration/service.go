@@ -64,8 +64,12 @@ type inflight struct {
 }
 
 const (
-	defaultFileTimeout = 15 * time.Second
+	// 单个文件读超时。网盘/FUSE 上个别文件会卡在 D 状态，Go 无法取消阻塞读，
+	// 只能靠超时让计算继续；太大会让整本书看起来「一直没结果」。
+	defaultFileTimeout = 5 * time.Second
 	maxStalled         = 2
+	// 单本书连续卡住这么多个文件就放弃本轮，先把已算出的部分返回给客户端。
+	maxStallsPerBook = 2
 )
 
 // Service 管理时长缓存与计算并发。
@@ -434,17 +438,17 @@ func (s *Service) Get(ctx context.Context, rel string, wait time.Duration) (Resu
 			close(inf.done)
 		}()
 
+		// 同样不能用请求 context：请求可能已经返回，排队等 worker 槽位时
+		// 不能因为请求 context 取消就放弃这次后台计算。
 		s.pendingReq.Add(1)
-		select {
-		case s.sem <- struct{}{}:
-		case <-ctx.Done():
-			s.pendingReq.Add(-1)
-			return
-		}
+		s.sem <- struct{}{}
 		s.pendingReq.Add(-1)
 		defer func() { <-s.sem }()
 
-		res := s.compute(ctx, rel, src, base, changed)
+		// 计算必须用独立的后台 context：wait=0 时 HTTP 请求会立刻返回、
+		// 请求 context 随即取消，继续用它会让后台计算只算一两个文件就停，
+		// 剩下的全被当成「失败」。
+		res := s.compute(context.Background(), rel, src, base, changed)
 		failed := failedOf(res, src)
 		s.mu.Lock()
 		if st, ok := s.books[rel]; ok {
@@ -511,6 +515,37 @@ func filterDurs(c *Cache, src *source) map[string]float64 {
 	return out
 }
 
+// cloneCache 复制一份缓存快照（地图都是新分配的），供部分结果发布使用。
+func cloneCache(c *Cache) *Cache {
+	out := &Cache{
+		Dirs:  make(map[string]int64, len(c.Dirs)),
+		Files: make(map[string]FileMeta, len(c.Files)),
+		Durs:  make(map[string]float64, len(c.Durs)),
+	}
+	for k, v := range c.Dirs {
+		out.Dirs[k] = v
+	}
+	for k, v := range c.Files {
+		out.Files[k] = v
+	}
+	for k, v := range c.Durs {
+		out.Durs[k] = v
+	}
+	return out
+}
+
+// publishPartial 把计算中的部分结果放进内存缓存（不影响正在进行的计算）。
+func (s *Service) publishPartial(rel string, next *Cache, failed int) {
+	snap := cloneCache(next)
+	s.mu.Lock()
+	if st, ok := s.books[rel]; ok {
+		st.cache = snap
+		st.loaded = true
+		st.failed = failed
+	}
+	s.mu.Unlock()
+}
+
 // failedOf 统计当前文件集里还缺时长的文件数。
 func failedOf(c *Cache, src *source) int {
 	if c == nil {
@@ -540,6 +575,9 @@ func (s *Service) compute(ctx context.Context, rel string, src *source, base *Ca
 		keep[p] = true
 	}
 
+	stalls := 0
+	failedCount := 0
+	processed := 0
 	for _, f := range src.files {
 		next.Files[f.Path] = FileMeta{Size: f.Size, Mtime: f.Mtime}
 		if !keep[f.Path] {
@@ -553,12 +591,28 @@ func (s *Service) compute(ctx context.Context, rel string, src *source, base *Ca
 		if ctx.Err() != nil {
 			return next
 		}
+		before := s.stalled.Load()
 		dur, ok := s.parseWithTimeout(filepath.Join(s.cfg.BooksDir, filepath.FromSlash(f.Path)))
+		processed++
 		if !ok {
+			failedCount++
 			s.failed.Add(1)
+			if s.stalled.Load() > before {
+				stalls++
+				if stalls >= maxStallsPerBook {
+					// 连续卡住：先把已算出的部分交出去，剩下的留给下次/后台
+					break
+				}
+			}
 			continue
 		}
 		next.Durs[f.Path] = dur
+
+		// 每算完一批就把部分结果发布出去：网盘上一本书要算几分钟时，
+		// 客户端至少能先看到已经算好的章节，而不是一直空着。
+		if processed%16 == 0 {
+			s.publishPartial(rel, next, failedCount)
+		}
 	}
 
 	s.computed.Add(1)

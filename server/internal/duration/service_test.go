@@ -3,6 +3,7 @@ package duration
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -192,6 +193,89 @@ func TestServiceAsyncPending(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("后台计算没完成: %+v", res)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// 回归：wait=0 时请求 context 会立刻被取消，后台计算不能跟着停。
+func TestServiceAsyncSurvivesRequestCancel(t *testing.T) {
+	books := t.TempDir()
+	seedBook(t, books, "book1", 100)
+	for i := 2; i <= 10; i++ {
+		writeFile(t, books, filepath.Join("book1", fmt.Sprintf("%03d.mp3", i)), buildCBR(100))
+	}
+	cfg := testConfig(t, books)
+	svc := New(cfg)
+	b, d := sourceFromDisk(t, books, "book1")
+	svc.SetSource(b, d)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	res, err := svc.Get(ctx, "book1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Pending {
+		t.Error("冷缓存 + wait=0 应该标记 pending")
+	}
+	cancel() // 模拟 HTTP 请求返回、请求 context 被取消
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		res, err = svc.Get(context.Background(), "book1", 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.Pending && res.Failed == 0 && len(res.Items) == 10 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("后台计算没有算完（请求取消把它带停了）: %+v", res)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// 回归：后台计算排队等 worker 槽位时，请求 context 取消也不能让它退出。
+func TestServiceAsyncQueuedSurvivesRequestCancel(t *testing.T) {
+	books := t.TempDir()
+	seedBook(t, books, "book1", 100)
+	cfg := testConfig(t, books)
+	svc := New(cfg)
+	b, d := sourceFromDisk(t, books, "book1")
+	svc.SetSource(b, d)
+
+	// 先把所有 worker 槽位占住，强制这次后台计算排队
+	for i := 0; i < cap(svc.sem); i++ {
+		svc.sem <- struct{}{}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	res, err := svc.Get(ctx, "book1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Pending {
+		t.Error("冷缓存 + wait=0 应该标记 pending")
+	}
+	cancel()
+
+	// 放掉槽位，后台计算应该继续
+	for i := 0; i < cap(svc.sem); i++ {
+		<-svc.sem
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		res, err = svc.Get(context.Background(), "book1", 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.Pending && res.Failed == 0 && len(res.Items) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("排队的后台计算被请求取消带停了: %+v", res)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
