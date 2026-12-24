@@ -121,8 +121,13 @@ LuCI → 服务 → 听书：
 | 启用服务 | 开 | 关掉即停止监听 |
 | 网页端口 | `8686` | 浏览器访问 `http://路由器IP:端口/` |
 | 书架目录 | `/mnt/audiobooks` | 每个子文件夹是一本书；改完保存会自动重启服务 |
+| 服务端实现 | `auto` | `auto`：装了 `tingshu-server` 就用新服务，否则旧 CGI；也可强制 `go` / `legacy` |
+| 写盘间隔 | `30s` | 进度/合集/暂停记录在内存合并后多久落盘；调大减少闪存写入 |
+| 时长计算并发 | `3` | 同时解析多少个音频文件的时长；弱路由或慢网盘调小 |
+| 扫描并发 | `4` | 扫描时同时读取多少个顶层目录 |
+| 扫描时统计文件信息 | 开 | 记录文件大小/mtime，用于备份体积与时长缓存校验；关掉减少网盘 stat |
 
-改完配置会重启 uhttpd 实例，几秒后刷新页面即可。
+改完配置会自动重启服务（新服务或旧 uhttpd 实例），几秒后刷新页面即可。两种实现接口和 `/etc/tingshu` 数据完全一致，可随时切换。
 
 ## 接口
 
@@ -187,6 +192,14 @@ tar -xzf tingshu-full-*.tar.gz -C /
 
 ## 开发
 
+服务端有两套实现，接口、字段、磁盘格式完全一致，可以随时切换。网页端和安卓端都会先探测 v2 接口（新服务端的 `bootstrap` / `meta?format=2` / `/covers`），没有就自动退回旧接口：
+
+- **旧实现**：uhttpd 独立实例 + `/cgi-ts/*` shell CGI（`openwrt/files/usr/lib/tingshu/`）。
+- **新实现**：`server/` 下的 Go 单进程服务（`tingshu-server`），内存态 + 后台扫描 + gzip/ETag。
+  装上带二进制的 ipk 后 `init.d` 自动启用；`uci set tingshu.main.server='legacy'` 可切回。
+
+分析、方案与实测数据见 [docs/server-rewrite-plan.md](docs/server-rewrite-plan.md) 和 [docs/go-server.md](docs/go-server.md)。
+
 ### 目录结构
 
 ```
@@ -203,10 +216,18 @@ openwrt/
     usr/lib/tingshu/scan.sh          扫描书架目录生成 library.json
     usr/lib/tingshu/http.sh          CGI 公共函数（响应头、参数、原子写入）
     usr/lib/tingshu/auth.sh          用户 / 会话 / 鉴权
-    usr/lib/tingshu/api/*            8 个 CGI：auth users layout progress meta
-                                     collections pausemarks manage
+    usr/lib/tingshu/scanjob.sh       扫描后台任务入口（新服务在跑就转发，否则退回 legacy）
+    usr/lib/tingshu/scanjob-legacy.sh 旧的扫描后台任务脚本（uhttpd + CGI 模式用）
+    usr/lib/tingshu/api/*            CGI：auth users layout progress meta collections
+                                     pausemarks manage sync scan durations backup
   htdocs/…/view/tingshu/main.js      LuCI 管理页
   src/www/                           打包时从根目录同步过来的网页副本
+server/                              新服务端（Go，单进程常驻，接口与旧 CGI 完全兼容）
+  cmd/tingshu-server/                入口 + 本地控制 socket（LuCI 用）
+  internal/                          config / auth / store / scan / duration / httpapi
+  scripts/build.sh                   按 OpenWrt 架构交叉编译静态二进制
+  scripts/bench-compare.sh           旧 CGI 与新服务的同数据对比基准
+docs/                                服务端性能分析与重写方案、实现说明
 android/                             安卓客户端（Kotlin + Compose + Media3）
   app/src/main/java/com/tingshu/app/
     data/                            HTTP 客户端、书库、进度、封面缓存、局域网扫描
@@ -220,8 +241,12 @@ android/                             安卓客户端（Kotlin + Compose + Media3
 | 任务 | 命令 |
 |---|---|
 | 本地预览网页 | `python -m http.server 8765` 或双击 `启动听书.bat` |
-| 网页冒烟测试 | `npm install`（仅首次）→ `npm test` |
-| 打包 ipk | `python3 build_ipk.py`（产物在 `dist/`） |
+| 网页冒烟测试 | `npm install`（仅首次）→ `npm test`（旧接口 76 项 + v2 接口 27 项） |
+| 网页端端到端 | `npm run test:e2e`（真实 `tingshu-server` + 真实 `app.js`，没有 Go 时自动跳过） |
+| 打包 ipk（旧 CGI） | `python3 build_ipk.py`（产物在 `dist/`） |
+| 打包带新服务的 ipk | `python3 build_ipk.py --server-arch mipsel_24kc`（或 `--server-bin <路径> --arch <架构>`） |
+| 新服务端单测 | `cd server && go vet ./... && go test ./...` |
+| 新旧实现性能对比 | `sh server/scripts/bench-compare.sh` |
 | 用 SDK 打包 | `cp -r openwrt package/luci-app-tingshu && make package/luci-app-tingshu/compile V=s` |
 | 构建 APK | `cd android && ./gradlew assembleRelease` |
 | 安卓单测 | `cd android && ./gradlew testDebugUnitTest` |

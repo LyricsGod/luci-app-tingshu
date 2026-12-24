@@ -8,11 +8,17 @@ ipk = ar/gzip 归档，里面依次是：
     data.tar.gz       (实际安装的文件树)
 
 用法：
-    python build_ipk.py                # 版本号取自 app.js 的 APP_VERSION
+    python build_ipk.py                          # 纯旧 CGI 包（Architecture: all）
     python build_ipk.py --version 1.5.0
     python build_ipk.py --out-dir dist
+    python build_ipk.py --server-arch mipsel_24kc   # 用本机 go 交叉编译新服务并打进包
+    python build_ipk.py --server-bin dist/bin/mipsel_24kc/tingshu-server --arch mipsel_24kc
 
-产物：dist/luci-app-tingshu_<ver>-<release>_all.ipk
+带 --server-arch / --server-bin 时，包里会多一个 /usr/bin/tingshu-server，
+Architecture 也会变成对应架构（不再是 all）。init.d 检测到它就自动切到新服务，
+没装二进制时仍然走旧的 uhttpd + shell CGI。
+
+产物：dist/luci-app-tingshu_<ver>-<release>_<arch>.ipk
 """
 
 from __future__ import annotations
@@ -21,7 +27,9 @@ import argparse
 import gzip
 import hashlib
 import io
+import os
 import re
+import subprocess
 import sys
 import tarfile
 import time
@@ -50,6 +58,60 @@ CONFFILES = ("/etc/config/tingshu",)
 
 EXEC_PREFIXES = ("etc/init.d/", "etc/uci-defaults/")
 
+SERVER_DEST = "usr/bin/tingshu-server"
+
+# OpenWrt 包架构 -> Go 交叉编译环境
+GO_ARCH_MAP: dict[str, dict[str, str]] = {
+    "x86_64": {"GOARCH": "amd64"},
+    "x86": {"GOARCH": "386"},
+    "aarch64": {"GOARCH": "arm64"},
+    "arm_cortex-a5": {"GOARCH": "arm", "GOARM": "5"},
+    "arm_arm1176": {"GOARCH": "arm", "GOARM": "5"},
+    "arm_arm926": {"GOARCH": "arm", "GOARM": "5"},
+    "arm_cortex-a7": {"GOARCH": "arm", "GOARM": "7"},
+    "arm_cortex-a8": {"GOARCH": "arm", "GOARM": "7"},
+    "arm_cortex-a9": {"GOARCH": "arm", "GOARM": "7"},
+    "arm_cortex-a17": {"GOARCH": "arm", "GOARM": "7"},
+    "arm_mpcore": {"GOARCH": "arm", "GOARM": "7"},
+    "arm": {"GOARCH": "arm", "GOARM": "7"},
+    "mipsel_74kc": {"GOARCH": "mipsle", "GOMIPS": "hardfloat"},
+    "mipsel": {"GOARCH": "mipsle", "GOMIPS": "softfloat"},
+    "mips": {"GOARCH": "mips", "GOMIPS": "softfloat"},
+    "riscv64": {"GOARCH": "riscv64"},
+}
+
+
+def go_env_for(arch: str) -> dict[str, str]:
+    """把 OpenWrt 架构名映射成 Go 的交叉编译环境变量。"""
+    if arch in GO_ARCH_MAP:
+        return GO_ARCH_MAP[arch]
+    # 退化为最长前缀匹配：arm_cortex-a7_neon -> arm_cortex-a7
+    for key in sorted(GO_ARCH_MAP, key=len, reverse=True):
+        if arch.startswith(key):
+            return GO_ARCH_MAP[key]
+    raise SystemExit(f"不认识的架构: {arch}（可手工用 --server-bin 传预编译二进制）")
+
+
+def build_server(arch: str, out_dir: Path) -> Path:
+    """用本机 go 交叉编译 tingshu-server。"""
+    env = dict(os.environ)
+    env.update(go_env_for(arch))
+    env["CGO_ENABLED"] = "0"
+    env["GOOS"] = "linux"
+
+    target_dir = out_dir / "bin" / arch
+    target_dir.mkdir(parents=True, exist_ok=True)
+    binary = target_dir / "tingshu-server"
+
+    print(f"  编译 tingshu-server（{arch} -> {' '.join(f'{k}={v}' for k, v in go_env_for(arch).items())}）")
+    subprocess.run(
+        ["go", "build", "-trimpath", "-ldflags", "-s -w", "-o", str(binary), "./cmd/tingshu-server"],
+        cwd=str(BASE / "server"),
+        env=env,
+        check=True,
+    )
+    return binary
+
 
 def read_app_version(default: str = "0.0.0") -> str:
     """从 app.js 里读出 APP_VERSION，保证网页与 ipk 版本一致。"""
@@ -63,11 +125,13 @@ def read_app_version(default: str = "0.0.0") -> str:
 
 
 def is_executable(dest: str) -> bool:
-    """安装后需要 +x 的文件：启动脚本、uci-defaults、书库脚本与 CGI。"""
+    """安装后需要 +x 的文件：启动脚本、uci-defaults、书库脚本、CGI 与新服务二进制。"""
     if dest.startswith(EXEC_PREFIXES):
         return True
     if dest.startswith("usr/lib/tingshu/"):
         return dest.endswith(".sh") or "/api/" in dest
+    if dest == SERVER_DEST:
+        return True
     return False
 
 
@@ -135,7 +199,7 @@ def make_ipk(control_tgz: bytes, data_tgz: bytes) -> bytes:
     return out.getvalue()
 
 
-def build_control_tgz(version: str, release: str, installed_kb: int) -> bytes:
+def build_control_tgz(version: str, release: str, installed_kb: int, arch: str = ARCH) -> bytes:
     control = (
         f"Package: {NAME}\n"
         f"Version: {version}-{release}\n"
@@ -145,7 +209,7 @@ def build_control_tgz(version: str, release: str, installed_kb: int) -> bytes:
         "License: MIT\n"
         "Section: luci\n"
         "Priority: optional\n"
-        f"Architecture: {ARCH}\n"
+        f"Architecture: {arch}\n"
         f"Installed-Size: {installed_kb}\n"
         "Maintainer: tingshu\n"
         "Description: 听书 - 局域网有声书书架\n"
@@ -204,29 +268,55 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--release", default=RELEASE, help=f"包修订号，默认 {RELEASE}")
     parser.add_argument("--out-dir", default=str(DIST), help="输出目录，默认 dist/")
     parser.add_argument("--quiet", action="store_true", help="只打印结果，不列出每个文件")
+    parser.add_argument("--server-arch", default=None,
+                        help="用本机 go 交叉编译新服务并打进包（OpenWrt 架构名，如 mipsel_24kc）")
+    parser.add_argument("--server-bin", default=None,
+                        help="直接使用已编译好的 tingshu-server 二进制")
+    parser.add_argument("--arch", default=None,
+                        help="ipk 的 Architecture；带新服务时默认取服务架构，否则 all")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     version = args.version or read_app_version()
-    out_dir = Path(args.out_dir)
+    # 相对路径要转成绝对路径：交叉编译在 server/ 目录下执行，
+    # 相对 out_dir 会落到 server/ 里而不是仓库根目录。
+    out_dir = Path(args.out_dir).resolve()
 
     sync_web()
     files = collect_files()
     if not files:
         sys.exit("没有可打包的文件")
 
+    arch = args.arch or ARCH
+    server_bin: Path | None = None
+    if args.server_bin:
+        server_bin = Path(args.server_bin)
+        if not server_bin.is_file():
+            sys.exit(f"找不到二进制: {server_bin}")
+        arch = args.arch or args.server_arch or ARCH
+    elif args.server_arch:
+        server_bin = build_server(args.server_arch, out_dir)
+        arch = args.arch or args.server_arch
+
+    if server_bin is not None:
+        files[SERVER_DEST] = server_bin
+
     installed_kb = max(1, round((sum(p.stat().st_size for p in files.values()) + 4096) / 1024))
-    control_tgz = build_control_tgz(version, args.release, installed_kb)
+    control_tgz = build_control_tgz(version, args.release, installed_kb, arch)
     data_tgz, total, crlf_fixed = build_data_tgz(files)
     ipk = make_ipk(control_tgz, data_tgz)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"{NAME}_{version}-{args.release}_{ARCH}.ipk"
+    out = out_dir / f"{NAME}_{version}-{args.release}_{arch}.ipk"
     out.write_bytes(ipk)
 
     print(f"打包完成: {out}")
+    if server_bin is not None:
+        print(f"  含新服务二进制: {server_bin}（init.d 检测到后自动启用）")
+    else:
+        print("  未含 tingshu-server：安装后走旧 uhttpd + shell CGI")
     print(f"  版本 {version}-{args.release}，文件数 {len(files)}，"
           f"未压缩 {total / 1024:.1f} KB，ipk {len(ipk) / 1024:.1f} KB")
     if crlf_fixed:

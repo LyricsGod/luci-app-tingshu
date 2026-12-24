@@ -5,6 +5,8 @@
 uci -q get tingshu.main.port >/dev/null 2>&1 || uci set tingshu.main.port='8686'
 uci -q get tingshu.main.books_dir >/dev/null 2>&1 || uci set tingshu.main.books_dir='/mnt/audiobooks'
 uci -q get tingshu.main.enabled >/dev/null 2>&1 || uci set tingshu.main.enabled='1'
+# 服务端实现：auto = 装了 tingshu-server 就用新服务，否则旧 CGI
+uci -q get tingshu.main.server >/dev/null 2>&1 || uci set tingshu.main.server='auto'
 uci -q commit tingshu
 
 /etc/init.d/tingshu enable

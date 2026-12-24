@@ -50,7 +50,12 @@ data class MetaRecord(
     val coverBase64: String?,
     val coverType: String?,
     val updatedAt: Long,
+    /** v2（meta?format=2）：封面是服务端地址 /covers/<id>，不再带 base64。 */
+    val coverUrl: String? = null,
 )
+
+/** 保存书籍时封面怎么处理。 */
+enum class CoverIntent { KEEP, SET, CLEAR }
 
 /** 合集。和服务端 collections 接口的字段一一对应。 */
 data class Collection(

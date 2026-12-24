@@ -7,7 +7,24 @@
 
 return view.extend({
 	load: function() {
-		return uci.load('tingshu');
+		var self = this;
+
+		return uci.load('tingshu').then(function() {
+			return fs.stat('/usr/bin/tingshu-server').catch(function() { return null; });
+		}).then(function(st) {
+			self.serverBin = st;
+			self.serverAlive = false;
+
+			/* 只有装了二进制才去探控制 socket：旧实现没有这个文件，探了也只会失败 */
+			if (!st)
+				return;
+
+			return fs.exec('/usr/bin/tingshu-server', [ 'ctl', 'ping' ]).then(function(res) {
+				self.serverAlive = !!(res && res.code === 0);
+			}).catch(function() {
+				self.serverAlive = false;
+			});
+		});
 	},
 
 	render: function() {
@@ -16,7 +33,8 @@ return view.extend({
 
 		m = new form.Map('tingshu', _('听书'),
 			_('把路由器上的有声书目录做成一个网页书架。手机、平板、电脑在局域网里打开就能听，' +
-			  '支持断点记忆、倍速、定时关闭和合集；听书进度保存在各自的浏览器里。'));
+			  '支持断点记忆、倍速、定时关闭和合集。服务端支持新服务（tingshu-server）和旧 CGI 两种实现，' +
+			  '接口与数据目录完全一致，可随时切换。'));
 
 		s = m.section(form.NamedSection, 'main', 'tingshu');
 		s.anonymous = true;
@@ -39,6 +57,72 @@ return view.extend({
 			  '常见位置：U 盘 /mnt/sda1、移动硬盘 /mnt/sdb1，或用 mount 挂进来的网络共享。'));
 		o.placeholder = '/mnt/audiobooks';
 		o.default = '/mnt/audiobooks';
+		o.rmempty = false;
+
+		o = s.option(form.ListValue, 'server', _('服务端实现'),
+			_('自动：装了 tingshu-server 就用新服务，否则用旧的 uhttpd + shell CGI。' +
+			  '两种实现的接口和 /etc/tingshu 数据格式完全一致，可以随时切换。'));
+		o.value('auto', _('自动（推荐）'));
+		o.value('go', _('新服务（tingshu-server）'));
+		o.value('legacy', _('旧实现（uhttpd + shell CGI）'));
+		o.default = 'auto';
+		o.rmempty = false;
+
+		o = s.option(form.DummyValue, '_serverinfo', _('当前状态'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			var configured = uci.get('tingshu', 'main', 'server') || 'auto';
+			var hasBin = !!self.serverBin;
+			var mode;
+
+			if (configured === 'go')
+				mode = _('新服务（tingshu-server）');
+			else if (configured === 'legacy')
+				mode = _('旧实现（uhttpd + shell CGI）');
+			else
+				mode = hasBin ? _('自动：新服务（tingshu-server）') : _('自动：旧实现（uhttpd + shell CGI）');
+
+			var lines = [
+				E('div', {}, _('配置：%s').format(mode)),
+				E('div', { 'class': 'cbi-value-description' },
+					hasBin
+						? (self.serverAlive ? _('检测到 tingshu-server 二进制，控制 socket 正常（新服务正在运行）。')
+						                    : _('检测到 tingshu-server 二进制，但控制 socket 未响应（服务未启动，或当前用的是旧实现）。'))
+						: _('未找到 /usr/bin/tingshu-server，将使用旧实现。'))
+			];
+
+			if (configured === 'go' && !hasBin)
+				lines.push(E('div', { 'style': 'color:#c00' },
+					_('配置要求用新服务，但二进制不存在，启动时会自动退回旧实现。')));
+
+			return E('div', {}, lines);
+		};
+
+		o = s.option(form.Value, 'flush_interval', _('写盘间隔'),
+			_('进度、合集、暂停记录在内存里合并后多久落盘一次，支持 5s / 1m 这类写法，默认 30s。' +
+			  '调大能减少闪存写入，代价是断电时最多丢一个周期的数据。'));
+		o.placeholder = '30s';
+		o.default = '30s';
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'duration_workers', _('时长计算并发'),
+			_('同时解析多少个音频文件的时长，默认 3。路由器性能弱或网盘慢时调小，避免把 NAS 压垮。'));
+		o.datatype = 'range(1,16)';
+		o.placeholder = '3';
+		o.default = '3';
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'scan_workers', _('扫描并发'),
+			_('扫描时同时读取多少个顶层目录，默认 4。网盘延迟高时适当调大，本地盘保持默认即可。'));
+		o.datatype = 'range(1,16)';
+		o.placeholder = '4';
+		o.default = '4';
+		o.rmempty = false;
+
+		o = s.option(form.Flag, 'scan_stat_files', _('扫描时统计文件信息'),
+			_('扫描时顺带记录每个文件的大小和修改时间，用于媒体体积统计和时长缓存校验。' +
+			  '关掉能减少网盘上的 stat 往返，但备份页的媒体体积和时长缓存会退化。'));
+		o.default = '1';
 		o.rmempty = false;
 
 		o = s.option(form.DummyValue, '_url', _('访问地址'));
