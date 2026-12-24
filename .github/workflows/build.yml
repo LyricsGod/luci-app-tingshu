@@ -68,6 +68,19 @@ jobs:
       - name: CGI 冒烟测试
         run: python3 test/cgi-smoke.py
 
+      - name: Go 服务端（vet + 单测）
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Go vet / test
+        working-directory: server
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: 端到端（真实服务 + 网页端）
+        run: npm run test:e2e
+
       - name: Python 语法
         run: |
           python3 -m py_compile build_ipk.py
@@ -125,22 +138,41 @@ jobs:
         with:
           python-version: '3.x'
 
-      - name: 生成 ipk
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: '生成 ipk（旧 CGI 版，Architecture: all）'
         run: python3 build_ipk.py
+
+      - name: 生成带新服务的 ipk（按架构交叉编译）
+        run: |
+          set -e
+          for arch in x86_64 aarch64_cortex-a53 arm_cortex-a7 mipsel_24kc; do
+            python3 build_ipk.py --server-arch "$arch" --quiet
+          done
 
       - name: 校验包结构
         run: |
           python3 - <<'PY'
-          import gzip, io, tarfile, glob, sys
-          p = glob.glob('dist/*.ipk')[0]
-          t = tarfile.open(fileobj=io.BytesIO(gzip.decompress(open(p,'rb').read())))
-          names = [m.name for m in t.getmembers()]
-          need = ['./debian-binary', './data.tar.gz', './control.tar.gz']
-          for n in need:
-              assert n in names, '缺少 ' + n
-          ct = tarfile.open(fileobj=io.BytesIO(t.extractfile('./control.tar.gz').read()))
-          assert './control' in [m.name for m in ct.getmembers()]
-          print('ok', p, len(open(p,'rb').read()), 'bytes')
+          import gzip, io, tarfile, glob
+          paths = sorted(glob.glob('dist/*.ipk'))
+          assert paths, '没有生成 ipk'
+          for p in paths:
+              t = tarfile.open(fileobj=io.BytesIO(gzip.decompress(open(p,'rb').read())))
+              names = [m.name for m in t.getmembers()]
+              for n in ('./debian-binary', './data.tar.gz', './control.tar.gz'):
+                  assert n in names, f'{p} 缺少 {n}'
+              ct = tarfile.open(fileobj=io.BytesIO(t.extractfile('./control.tar.gz').read()))
+              assert './control' in [m.name for m in ct.getmembers()], p
+              control = ct.extractfile('./control').read().decode()
+              arch = [l for l in control.splitlines() if l.startswith('Architecture:')][0]
+              dt = tarfile.open(fileobj=io.BytesIO(t.extractfile('./data.tar.gz').read()))
+              members = {m.name: m for m in dt.getmembers()}
+              has_server = './usr/bin/tingshu-server' in members
+              if has_server:
+                  assert members['./usr/bin/tingshu-server'].mode & 0o111, f'{p} 二进制没有执行权限'
+              print('ok', p, arch, 'server=' + str(has_server), len(open(p,'rb').read()), 'bytes')
           PY
 
       - uses: actions/upload-artifact@v4

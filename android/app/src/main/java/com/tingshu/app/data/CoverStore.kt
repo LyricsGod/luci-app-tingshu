@@ -60,6 +60,20 @@ class CoverStore(context: Context) {
         runCatching { dir.listFiles()?.forEach { it.delete() } }
     }
 
+    /** 已落盘的封面文件（不存在或为空返回 null）。 */
+    fun file(hex: String): File? = File(dir, "$hex.img").takeIf { it.isFile && it.length() > 0 }
+
+    /** 封面来源指纹：老格式记 base64 哈希，v2 记 coverUrl。 */
+    fun sourceOf(hex: String): String? = fingerprintOf(hex)
+
+    /** 记下封面来源；来源变了（换了封面 / 服务端从旧格式升到 v2）下次就重新取。 */
+    fun markSource(hex: String, source: String) {
+        runCatching {
+            if (!dir.isDirectory) dir.mkdirs()
+            File(dir, "$hex.fp").writeText(source)
+        }
+    }
+
     private companion object {
         const val MAX_BYTES = 8 * 1024 * 1024
     }

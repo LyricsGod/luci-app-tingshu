@@ -56,6 +56,10 @@ endef
 define Build/Compile
 endef
 
+# 可选：把预编译好的 tingshu-server 放进包里（SDK 里通常没有 Go 工具链）。
+# 产物由 `server/scripts/build.sh <架构>` 生成，放到 openwrt/src/bin/tingshu-server。
+# 没放就只打旧 CGI 版，init.d 会自动退回 legacy 模式。
+
 define Package/luci-app-tingshu/install
 	$(INSTALL_DIR) $(1)/usr/share/tingshu/www
 	$(INSTALL_DATA) ./src/www/index.html $(1)/usr/share/tingshu/www/
@@ -66,18 +70,19 @@ define Package/luci-app-tingshu/install
 
 	$(INSTALL_DIR) $(1)/usr/lib/tingshu/api
 	$(INSTALL_BIN) ./files/usr/lib/tingshu/scan.sh $(1)/usr/lib/tingshu/scan.sh
+	$(INSTALL_BIN) ./files/usr/lib/tingshu/scanjob.sh $(1)/usr/lib/tingshu/scanjob.sh
+	$(INSTALL_BIN) ./files/usr/lib/tingshu/scanjob-legacy.sh $(1)/usr/lib/tingshu/scanjob-legacy.sh
 	$(INSTALL_DATA) ./files/usr/lib/tingshu/auth.sh $(1)/usr/lib/tingshu/auth.sh
 	$(INSTALL_DATA) ./files/usr/lib/tingshu/http.sh $(1)/usr/lib/tingshu/http.sh
 	$(INSTALL_DATA) ./files/usr/lib/tingshu/durations.pl $(1)/usr/lib/tingshu/durations.pl
-	$(INSTALL_BIN) ./files/usr/lib/tingshu/api/progress $(1)/usr/lib/tingshu/api/progress
-	$(INSTALL_BIN) ./files/usr/lib/tingshu/api/manage $(1)/usr/lib/tingshu/api/manage
-	$(INSTALL_BIN) ./files/usr/lib/tingshu/api/collections $(1)/usr/lib/tingshu/api/collections
-	$(INSTALL_BIN) ./files/usr/lib/tingshu/api/meta $(1)/usr/lib/tingshu/api/meta
-	$(INSTALL_BIN) ./files/usr/lib/tingshu/api/pausemarks $(1)/usr/lib/tingshu/api/pausemarks
-	$(INSTALL_BIN) ./files/usr/lib/tingshu/api/auth $(1)/usr/lib/tingshu/api/auth
-	$(INSTALL_BIN) ./files/usr/lib/tingshu/api/users $(1)/usr/lib/tingshu/api/users
-	$(INSTALL_BIN) ./files/usr/lib/tingshu/api/layout $(1)/usr/lib/tingshu/api/layout
-	$(INSTALL_BIN) ./files/usr/lib/tingshu/api/durations $(1)/usr/lib/tingshu/api/durations
+	# 接口脚本整目录安装（新增接口不用再改这里）
+	$(INSTALL_BIN) ./files/usr/lib/tingshu/api/* $(1)/usr/lib/tingshu/api/
+
+	# 新服务二进制（可选）：没有 src/bin/tingshu-server 时只打旧 CGI 版
+	$(INSTALL_DIR) $(1)/usr/bin
+	if [ -f ./src/bin/tingshu-server ]; then \
+		$(INSTALL_BIN) ./src/bin/tingshu-server $(1)/usr/bin/tingshu-server; \
+	fi
 
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/etc/init.d/tingshu $(1)/etc/init.d/tingshu

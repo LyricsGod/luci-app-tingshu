@@ -192,6 +192,172 @@ class TingshuApiTest {
         assertTrue(api.deleteBook(base, "三体"))
     }
 
+    /* ---------------- v2 接口（新服务端） ---------------- */
+
+    /** 模拟新服务端：bootstrap + meta v2 + /covers。 */
+    private fun v2Server(): TinyHttpServer = TinyHttpServer { method, path, _ ->
+        when {
+            path.contains("/cgi-ts/bootstrap") -> BOOTSTRAP
+            path.startsWith("/covers/") -> """{"ok":true,"coverUrl":"$path?v=1"}"""
+            path.contains("/cgi-ts/meta") ->
+                if (method == "POST") """{"ok":true,"coverUrl":null}""" else META_V2
+            else -> """{"ok":false}"""
+        }
+    }
+
+    @Test
+    fun `meta v2 用 coverUrl 而不是 base64`() = runBlocking {
+        val v2 = v2Server()
+        try {
+            val meta = api.fetchMeta("http://127.0.0.1:${v2.port}/")
+            val record = meta[Hex.encode("net:三体")]
+            assertNotNull(record)
+            assertNull(record!!.coverBase64)
+            assertEquals("/covers/6e65743ae4b889e4bd93?v=1700000000000", record.coverUrl)
+            assertEquals("三体（典藏版）", record.title)
+        } finally {
+            v2.close()
+        }
+    }
+
+    @Test
+    fun `v2 能力探测认 bootstrap`() = runBlocking {
+        val v2 = v2Server()
+        try {
+            assertTrue(api.supportsV2("http://127.0.0.1:${v2.port}/"))
+        } finally {
+            v2.close()
+        }
+        // 老服务端（默认 fixture）没有 bootstrap
+        assertTrue(!api.supportsV2(base))
+    }
+
+    @Test
+    fun `v2 保存只改文字不带封面`() = runBlocking {
+        val v2 = v2Server()
+        try {
+            val b = "http://127.0.0.1:${v2.port}/"
+            assertTrue(
+                api.pushMeta(
+                    base = b,
+                    bookId = "net:三体",
+                    title = "新书名",
+                    description = "新简介",
+                    palette = 3,
+                    coverBytes = "hello".toByteArray(),
+                    coverType = "image/jpeg",
+                    coverIntent = CoverIntent.KEEP,
+                )
+            )
+            val metaTarget = v2.targets.keys.firstOrNull { it.startsWith("POST /cgi-ts/meta") }
+            assertNotNull("应该写文本字段", metaTarget)
+            assertTrue("应该带 format=2：$metaTarget", metaTarget!!.contains("format=2"))
+
+            val body = org.json.JSONObject(v2.targets[metaTarget].orEmpty())
+            assertEquals("新书名", body.getString("title"))
+            assertEquals("新简介", body.getString("desc"))
+            assertTrue("不应该带封面 base64", !body.has("cover"))
+            assertTrue("封面没动不该带 coverAction", !body.has("coverAction"))
+            assertTrue("KEEP 不该上传封面", v2.targets.keys.none { it.startsWith("PUT /covers/") })
+        } finally {
+            v2.close()
+        }
+    }
+
+    @Test
+    fun `v2 保存新封面先 PUT 再写文本`() = runBlocking {
+        val v2 = v2Server()
+        try {
+            val b = "http://127.0.0.1:${v2.port}/"
+            assertTrue(
+                api.pushMeta(
+                    base = b,
+                    bookId = "net:三体",
+                    title = "书名",
+                    description = "",
+                    palette = null,
+                    coverBytes = "hello".toByteArray(),
+                    coverType = "image/png",
+                    coverIntent = CoverIntent.SET,
+                )
+            )
+            val putKey = v2.targets.keys.firstOrNull { it.startsWith("PUT /covers/") }
+            assertNotNull("应该 PUT 封面", putKey)
+            assertEquals("hello", v2.targets[putKey!!])
+
+            val metaTarget = v2.targets.keys.firstOrNull { it.startsWith("POST /cgi-ts/meta") }
+            assertNotNull("应该写文本字段", metaTarget)
+            val body = org.json.JSONObject(v2.targets[metaTarget!!].orEmpty())
+            assertTrue("文本里不该再带封面", !body.has("cover"))
+            assertTrue("换封面时不该带 coverAction", !body.has("coverAction"))
+        } finally {
+            v2.close()
+        }
+    }
+
+    @Test
+    fun `v2 放弃封面带 coverAction clear`() = runBlocking {
+        val v2 = v2Server()
+        try {
+            val b = "http://127.0.0.1:${v2.port}/"
+            assertTrue(
+                api.pushMeta(
+                    base = b,
+                    bookId = "net:三体",
+                    title = "书名",
+                    description = "",
+                    palette = null,
+                    coverBytes = null,
+                    coverType = null,
+                    coverIntent = CoverIntent.CLEAR,
+                )
+            )
+            val metaTarget = v2.targets.keys.firstOrNull { it.startsWith("POST /cgi-ts/meta") }
+            assertNotNull("应该写文本字段", metaTarget)
+            val body = org.json.JSONObject(v2.targets[metaTarget!!].orEmpty())
+            assertEquals("clear", body.getString("coverAction"))
+            assertTrue("不该带封面 base64", !body.has("cover"))
+            assertTrue("放弃封面不该 PUT", v2.targets.keys.none { it.startsWith("PUT /covers/") })
+        } finally {
+            v2.close()
+        }
+    }
+
+    @Test
+    fun `老服务端保存仍走整包 POST`() = runBlocking {
+        assertTrue(!api.supportsV2(base))
+        assertTrue(
+            api.pushMeta(
+                base = base,
+                bookId = "net:三体",
+                title = "书名",
+                description = "简介",
+                palette = 1,
+                coverBytes = "hello".toByteArray(),
+                coverType = "image/jpeg",
+            )
+        )
+        val metaTarget = server.targets.keys.firstOrNull { it.startsWith("POST /cgi-ts/meta") }
+        assertNotNull("应该整包 POST", metaTarget)
+        assertTrue("老服务端不该带 format=2：$metaTarget", !metaTarget!!.contains("format=2"))
+        val body = org.json.JSONObject(server.targets[metaTarget].orEmpty())
+        assertEquals("aGVsbG8=", body.getString("cover"))
+    }
+
+    @Test
+    fun `封面字节能下载`() = runBlocking {
+        val v2 = TinyHttpServer { _, path, _ ->
+            if (path.startsWith("/covers/")) "cover-bytes" else """{"ok":false}"""
+        }
+        try {
+            val bytes = api.fetchCoverBytes("http://127.0.0.1:${v2.port}/", "/covers/abc?v=1")
+            assertNotNull(bytes)
+            assertEquals("cover-bytes", String(bytes!!, Charsets.UTF_8))
+        } finally {
+            v2.close()
+        }
+    }
+
     private companion object {
         const val LIBRARY = """
             {"generated":1700000000,"root":"/mnt/audiobooks","books":[
@@ -207,6 +373,21 @@ class TingshuApiTest {
               "id":"6e65743ae4b889e4bd93","title":"三体（典藏版）","desc":"文化大革命如火如荼",
               "palette":3,"cover":"aGVsbG8=","coverType":"image/png","updatedAt":1700000000000
             }}}
+        """
+
+        const val META_V2 = """
+            {"ok":true,"items":{"6e65743ae4b889e4bd93":{
+              "id":"6e65743ae4b889e4bd93","title":"三体（典藏版）","desc":"文化大革命如火如荼",
+              "palette":3,"coverUrl":"/covers/6e65743ae4b889e4bd93?v=1700000000000",
+              "coverType":"image/png","updatedAt":1700000000000
+            }}}
+        """
+
+        const val BOOTSTRAP = """
+            {"ok":true,"user":"admin","role":"admin",
+             "versions":{"lib":"lib-1","meta":"meta-1","cols":"cols-1","progress":1,"pausemarks":1,"layout":1},
+             "progress":{"ok":true,"items":{}},"collections":[],
+             "pausemarks":{"items":[],"removed":{}},"layout":{"columns":3}}
         """
 
         const val PROGRESS = """
@@ -235,6 +416,9 @@ private class TinyHttpServer(
     private val socket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val port: Int get() = socket.localPort
 
+    /** 记录完整请求目标（含查询串）与请求体，用来断言 format=2 之类的参数。 */
+    val targets = ConcurrentHashMap<String, String>()
+
     private val thread = Thread {
         while (!socket.isClosed) {
             try {
@@ -244,7 +428,8 @@ private class TinyHttpServer(
                     val requestLine = readLine(input) ?: return@use
                     val parts = requestLine.split(" ")
                     val method = parts.getOrElse(0) { "GET" }
-                    val path = parts.getOrElse(1) { "/" }.substringBefore('?')
+                    val target = parts.getOrElse(1) { "/" }
+                    val path = target.substringBefore('?')
 
                     var contentLength = 0
                     while (true) {
@@ -263,6 +448,7 @@ private class TinyHttpServer(
                         read += n
                     }
 
+                    targets["$method $target"] = String(bodyBytes, 0, read, Charsets.UTF_8)
                     val payload = handler(method, path, String(bodyBytes, 0, read, Charsets.UTF_8))
                     val bytes = payload.toByteArray(Charsets.UTF_8)
                     val header = buildString {

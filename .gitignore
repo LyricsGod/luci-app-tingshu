@@ -10,6 +10,7 @@ build/
 _tmp_audio/
 .tmp-test/
 .workbuddy/
+.toolchain/
 
 # 系统
 .DS_Store

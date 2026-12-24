@@ -20,6 +20,7 @@ import com.tingshu.app.data.AudioCacheStore
 import com.tingshu.app.data.Book
 import com.tingshu.app.data.ChapterMarks
 import com.tingshu.app.data.Collection
+import com.tingshu.app.data.CoverIntent
 import com.tingshu.app.data.Hex
 import com.tingshu.app.data.PauseMark
 import com.tingshu.app.data.PauseMarksStore
@@ -1210,6 +1211,16 @@ class TingshuViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
+            // 封面意图：新封面 / 明确删除 / 没动（没动时 v2 不用再传一遍封面）。
+            // 「没动」但本地封面从没确认同步过（比如上次保存时断网），仍然要传一次。
+            val coverSynced = withContext(Dispatchers.IO) { covers.sourceOf(hex) != null }
+            val coverIntent = when {
+                coverBytes != null -> CoverIntent.SET
+                removeCover -> CoverIntent.CLEAR
+                pushBytes != null && !coverSynced -> CoverIntent.SET
+                else -> CoverIntent.KEEP
+            }
+
             val finalTitle = title.trim().ifBlank { book.folderTitle }
             val storeTitle = if (finalTitle == book.folderTitle) "" else finalTitle
             val newDesc = description.trim()
@@ -1225,11 +1236,17 @@ class TingshuViewModel(application: Application) : AndroidViewModel(application)
                             palette = palette,
                             coverBytes = pushBytes,
                             coverType = if (pushBytes != null) coverType ?: "image/jpeg" else null,
+                            coverIntent = coverIntent,
                         )
                     }.getOrDefault(false)
                 }
             } else {
                 false
+            }
+
+            // 传成功后记下「这张封面已经在服务器上」，之后只改文字就不用再传
+            if (ok && coverIntent == CoverIntent.SET) {
+                withContext(Dispatchers.IO) { covers.markSource(hex, "pushed") }
             }
 
             books.value = books.value.map { b ->

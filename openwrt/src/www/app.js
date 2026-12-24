@@ -582,10 +582,12 @@
     }
   }
 
-  async function loadUserLayout() {
+  async function loadUserLayout(prefetched) {
     try {
-      const res = await fetch(LAYOUT_API + '?t=' + Date.now(), { cache: 'no-store' });
-      const data = await res.json();
+      // bootstrap 里已经带了布局，就不用再单独请求
+      const data = prefetched
+        ? { ok: true, layout: prefetched }
+        : await (await fetch(LAYOUT_API + '?t=' + Date.now(), { cache: 'no-store' })).json();
       if (data && data.ok && data.layout) state.columns = clampColumns(data.layout.columns);
     } catch { /* 用自动列数 */ }
     applyLayout();
@@ -832,11 +834,7 @@
       if (m.title) book.title = m.title;
       if (m.desc) book.desc = m.desc;
       if (m.palette != null) book.palette = m.palette;
-      if (m.cover instanceof Blob) {
-        if (book.userCoverUrl) URL.revokeObjectURL(book.userCoverUrl);
-        book.userCover = m.cover;
-        book.userCoverUrl = URL.createObjectURL(m.cover);
-      }
+      if (m.cover instanceof Blob || m.coverUrl) applyCoverToBook(book, m);
     }
   }
 
@@ -891,7 +889,8 @@
   async function loadServerLibrary() {
     let data;
     try {
-      const res = await fetch(`${NET_INDEX}?t=${Date.now()}`, { cache: 'no-store' });
+      // 不加时间戳、允许缓存校验：服务端带 ETag，书库没变就回 304，省掉整份索引的传输
+      const res = await fetch(NET_INDEX, { cache: 'no-cache' });
       if (!res.ok) return null;
       data = await res.json();
     } catch {
@@ -1673,13 +1672,16 @@
 
   /* ================= 编辑书籍（封面 / 简介） ================= */
 
-  const editState = { book: null, palette: null, coverBlob: null, tempUrl: null, title: '', desc: '' };
+  // coverCleared：用户明确点了「放弃图片封面」，用来区分「本来就没有封面」
+  // 和「封面在服务端、本地没有 blob」——后者保存时不能当成清空。
+  const editState = { book: null, palette: null, coverBlob: null, tempUrl: null, coverCleared: false, title: '', desc: '' };
 
   function openEditor(book) {
     if (!isAdmin()) return;
     editState.book = book;
     editState.palette = book.palette != null ? book.palette : null;
     editState.coverBlob = book.userCover || null;
+    editState.coverCleared = false;
     if (editState.tempUrl) { URL.revokeObjectURL(editState.tempUrl); editState.tempUrl = null; }
 
     el.editTitle.value = book.title && book.title !== book.folderTitle ? book.title : '';
@@ -1711,7 +1713,7 @@
       title: el.editTitle.value.trim() || b.folderTitle,
       folderTitle: b.folderTitle,
       palette: editState.palette,
-      userCoverUrl: editState.tempUrl || (editState.coverBlob ? b.userCoverUrl : null),
+      userCoverUrl: editState.tempUrl || (editState.coverCleared ? null : (b.userCoverUrl || null)),
       folderCoverUrl: b.folderCoverUrl,
     }, 4);
   }
@@ -1741,6 +1743,7 @@
   function dropEditCover() {
     if (editState.tempUrl) { URL.revokeObjectURL(editState.tempUrl); editState.tempUrl = null; }
     editState.coverBlob = null;
+    editState.coverCleared = true;
   }
 
   /* ---- 封面裁切：可拖动、可缩放，方框内画面输出 720×720 ---- */
@@ -1890,14 +1893,26 @@
     const desc = el.editDesc.value.trim();
     editState.title = el.editTitle.value;
     editState.desc = el.editDesc.value;
+    // 封面意图要在改写 editState / 书对象之前算好：tempUrl 用完会被清掉
+    const coverIntent = editState.tempUrl ? 'set' : (editState.coverCleared ? 'clear' : 'keep');
+    // 服务端封面（/covers/...）要原样留在本地记录里，applyMeta 才能继续显示
+    const serverCoverUrl = (b.userCoverUrl && !String(b.userCoverUrl).startsWith('blob:')) ? b.userCoverUrl : null;
     const rec = {
       bookId: b.id,
       title: typedTitle && typedTitle !== b.folderTitle ? typedTitle : '',
       desc,
       palette: editState.palette,
       cover: editState.coverBlob || null,
+      coverUrl: null,
       updatedAt: Date.now(),
     };
+    if (editState.tempUrl) {
+      rec.cover = editState.coverBlob;          // 新上传 / 重新裁切的图
+    } else if (editState.coverCleared) {
+      rec.cover = null;                          // 用户明确放弃封面
+    } else {
+      rec.coverUrl = serverCoverUrl;             // 封面没动：保留服务端地址
+    }
 
     b.title = rec.title || b.folderTitle;
     b.desc = desc;
@@ -1905,18 +1920,19 @@
 
     if (editState.tempUrl) {
       // 新上传的图：把 blob 与 objectURL 交给书对象持有
-      if (b.userCoverUrl) URL.revokeObjectURL(b.userCoverUrl);
+      if (b.userCoverUrl && String(b.userCoverUrl).startsWith('blob:')) URL.revokeObjectURL(b.userCoverUrl);
       b.userCover = editState.coverBlob;
       b.userCoverUrl = editState.tempUrl;
       editState.tempUrl = null;
-    } else if (!editState.coverBlob) {
-      if (b.userCoverUrl) URL.revokeObjectURL(b.userCoverUrl);
+    } else if (editState.coverCleared || (!editState.coverBlob && !b.userCoverUrl)) {
+      // 用户放弃了封面，或者本来就没有封面
+      if (b.userCoverUrl && String(b.userCoverUrl).startsWith('blob:')) URL.revokeObjectURL(b.userCoverUrl);
       b.userCover = null;
       b.userCoverUrl = null;
     }
 
     try {
-      const empty = !rec.title && !rec.desc && rec.palette == null && !rec.cover;
+      const empty = !rec.title && !rec.desc && rec.palette == null && !rec.cover && !rec.coverUrl;
       if (empty) await dbDelete('meta', b.id);
       else await dbPut('meta', rec);
     } catch (err) {
@@ -1926,7 +1942,18 @@
     }
 
     // 同步到服务器（书名/简介/配色/封面，多端共享）
-    const pushed = await pushServerMeta(b);
+    const result = await pushServerMeta(b, coverIntent, true);
+    const pushed = !!(result && result.ok);
+    if (pushed && result.coverUrl) {
+      // 服务端已经存好封面：本地记录改成地址，下次加载直接用 /covers/<id>
+      rec.cover = null;
+      rec.coverUrl = result.coverUrl;
+      try {
+        const emptyNow = !rec.title && !rec.desc && rec.palette == null && !rec.coverUrl;
+        if (emptyNow) await dbDelete('meta', b.id);
+        else await dbPut('meta', rec);
+      } catch { /* 记不上也不影响本次显示 */ }
+    }
     closeEditor();
     if (state.bookView && state.bookView.id === b.id) renderBookView(b);
     renderLibrary();
@@ -3448,13 +3475,15 @@
   }
 
   /* 启动时从服务器拉一次，按 updatedAt 取新的那份 */
-  async function pullServerProgress() {
-    let data;
-    try {
-      const res = await fetch(SYNC_API + '?t=' + Date.now(), { cache: 'no-store' });
-      if (!res.ok) return 0;
-      data = await res.json();
-    } catch { return 0; }
+  async function pullServerProgress(prefetched) {
+    let data = prefetched || null;
+    if (!data) {
+      try {
+        const res = await fetch(SYNC_API, { cache: 'no-cache' });
+        if (!res.ok) return 0;
+        data = await res.json();
+      } catch { return 0; }
+    }
     if (!data || data.ok !== true || !data.items) return 0;
 
     syncEnabled = true;
@@ -3585,13 +3614,15 @@
   }
 
   /* 启动时拉一次，按每个合集 updatedAt 取新的 */
-  async function pullServerCollections() {
-    let data;
-    try {
-      const res = await fetch(COL_API + '?t=' + Date.now(), { cache: 'no-store' });
-      if (!res.ok) return 0;
-      data = await res.json();
-    } catch { return 0; }
+  async function pullServerCollections(prefetched) {
+    let data = prefetched || null;
+    if (!data) {
+      try {
+        const res = await fetch(COL_API, { cache: 'no-cache' });
+        if (!res.ok) return 0;
+        data = await res.json();
+      } catch { return 0; }
+    }
     if (!data || data.ok !== true) return 0;
 
     colSyncEnabled = true;
@@ -3645,6 +3676,29 @@
   const META_API = 'cgi-ts/meta';
   const metaPushedAt = new Map();
 
+  /* 新服务端（bootstrap 探测成功）才提供 v2 写入接口：
+     封面走 PUT /covers/<id> 传二进制，文本字段走 POST meta?format=2。
+     两组接口是同一个版本一起加的，所以用 bootstrap 作为判断依据。 */
+  function serverV2() { return bootstrapSupported === true; }
+
+  /* 把一条 meta 记录里的封面应用到内存里的书对象上。
+     封面有两种来源：本地 Blob（objectURL）或服务端地址（/covers/<id>）。
+     只有 objectURL 需要回收，服务端地址交给浏览器缓存。 */
+  function applyCoverToBook(book, meta) {
+    const old = book.userCoverUrl;
+    if (meta.cover instanceof Blob) {
+      book.userCover = meta.cover;
+      book.userCoverUrl = URL.createObjectURL(meta.cover);
+    } else if (meta.coverUrl) {
+      book.userCover = null;
+      book.userCoverUrl = meta.coverUrl;
+    } else {
+      book.userCover = null;
+      book.userCoverUrl = null;
+    }
+    if (old && String(old).startsWith('blob:')) URL.revokeObjectURL(old);
+  }
+
   function metaOf(book) {
     return {
       title: book.title && book.title !== book.folderTitle ? book.title : '',
@@ -3654,31 +3708,95 @@
     };
   }
 
-  /* 把一本书的元数据推到服务器 */
-  async function pushServerMeta(book) {
-    if (!book) return false;
+  /* 把一本书的元数据推到服务器。
+     coverIntent：'keep'（封面没动）/ 'set'（新封面）/ 'clear'（放弃封面）。
+
+     新服务端：封面用 PUT /covers/<id> 传二进制，文本字段用 POST meta?format=2，
+     不再把封面 base64 塞进 JSON —— 改个书名不用再传一遍封面。
+     老服务端：整包 POST（封面 base64），封面取不到就放弃推送，绝不抹掉服务器上的封面。
+
+     返回 { ok, coverUrl }。 */
+  async function pushServerMeta(book, coverIntent, force) {
+    if (!book) return { ok: false };
+    const intent = coverIntent || 'keep';
     const now = Date.now();
-    if (now - (metaPushedAt.get(book.id) || 0) < 1000) return true;
+    // 1 秒内的重复推送直接跳过；但用户点「保存」是明确意图，必须推
+    if (!force && now - (metaPushedAt.get(book.id) || 0) < 1000) return { ok: true };
     metaPushedAt.set(book.id, now);
 
+    const m = metaOf(book);
+    const hexId = hexOf(book.id);
+
+    /* ---- v2：封面与文本分开写 ---- */
+    if (serverV2()) {
+      try {
+        let coverUrl = null;
+
+        if (intent === 'set') {
+          const blob = book.userCover;
+          if (!(blob instanceof Blob)) {
+            console.warn('[meta] 标记为新封面但拿不到图片，跳过推送');
+            return { ok: false };
+          }
+          const put = await fetch('/covers/' + hexId, {
+            method: 'PUT',
+            headers: { 'Content-Type': blob.type || 'image/jpeg' },
+            body: blob,
+            credentials: 'same-origin',
+          });
+          const pdata = await put.json().catch(() => null);
+          if (!put.ok || !pdata || pdata.ok !== true) {
+            console.warn('[meta] 封面上传失败', put.status, pdata);
+            return { ok: false };
+          }
+          coverUrl = pdata.coverUrl || null;
+        }
+
+        const payload = { id: hexId, title: m.title, desc: m.desc, palette: m.palette, updatedAt: now };
+        if (intent === 'clear') payload.coverAction = 'clear';
+
+        const res = await fetch(META_API + '?format=2', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const rdata = await res.json().catch(() => null);
+        if (!res.ok || !rdata || rdata.ok !== true) {
+          console.warn('[meta] 推送失败', res.status, rdata);
+          return { ok: false };
+        }
+        return { ok: true, coverUrl: coverUrl || rdata.coverUrl || null };
+      } catch (err) {
+        console.warn('[meta] 同步异常', err && err.message);
+        return { ok: false };
+      }
+    }
+
+    /* ---- 老服务端：整包 POST，封面走 base64 ---- */
     try {
-      const m = metaOf(book);
       let coverB64 = '';
       let coverType = '';
-      // 封面编码失败不应阻塞简介/书名推送：单独 try，失败就跳过封面
-      try {
-        let coverBlob = m.coverBlob;
-        if (!(coverBlob instanceof Blob) && book.userCoverUrl && book.userCoverUrl.startsWith('blob:')) {
-          try { coverBlob = await (await fetch(book.userCoverUrl)).blob(); } catch { coverBlob = null; }
-        }
-        if (coverBlob instanceof Blob) {
+
+      // 这本书本来有封面（本地 blob 或服务端地址），推送时必须把它带上，
+      // 否则服务器会认为封面被清空。取不到就放弃这次推送，绝不抹掉服务器上的封面。
+      const hadCover = (m.coverBlob instanceof Blob) || !!book.userCoverUrl;
+      let coverBlob = m.coverBlob;
+      if (!(coverBlob instanceof Blob) && book.userCoverUrl) {
+        try { coverBlob = await (await fetch(book.userCoverUrl)).blob(); } catch { coverBlob = null; }
+      }
+      if (coverBlob instanceof Blob) {
+        try {
           coverType = coverBlob.type || 'image/png';
           coverB64 = await blobToBase64(coverBlob);
-        }
-      } catch { coverB64 = ''; coverType = ''; }
+        } catch { coverB64 = ''; coverType = ''; }
+      }
+      if (hadCover && !coverB64) {
+        console.warn('[meta] 封面取不到或编码失败，跳过本次推送，避免清掉服务器封面');
+        return { ok: false };
+      }
 
       const payload = {
-        id: hexOf(book.id),
+        id: hexId,
         title: m.title,
         desc: m.desc,
         palette: m.palette,
@@ -3695,13 +3813,13 @@
       const rdata = await res.json().catch(() => null);
       if (!res.ok || !rdata || rdata.ok !== true) {
         console.warn('[meta] 推送失败', res.status, rdata);
-        return false;
+        return { ok: false };
       }
-      return true;
+      return { ok: true, coverUrl: null };
 
     } catch (err) {
       console.warn('[meta] 同步异常', err && err.message);
-      return false;
+      return { ok: false };
     }
   }
 
@@ -3718,7 +3836,9 @@
   async function pullServerMeta() {
     let data;
     try {
-      const res = await fetch(META_API + '?t=' + Date.now(), { cache: 'no-store' });
+      // format=2：新服务端不返回封面 base64，只给 coverUrl（封面走 /covers/<id> 静态文件）。
+      // 老服务端会忽略这个参数、照旧返回 base64，下面的合并逻辑两种形状都认。
+      const res = await fetch(META_API + '?format=2', { cache: 'no-cache' });
       if (!res.ok) return 0;
       data = await res.json();
     } catch { return 0; }
@@ -3731,7 +3851,7 @@
       if (!rec || typeof rec !== 'object') continue;
       const bookId = unhex(hex);
       if (!bookId) continue;
-      if (!(rec.title || rec.desc || rec.palette != null || rec.cover)) continue;
+      if (!(rec.title || rec.desc || rec.palette != null || rec.cover || rec.coverUrl)) continue;
 
       // 本地 meta
       let local = null;
@@ -3744,7 +3864,11 @@
       // （服务器是多端汇聚点，通常是最权威的）。
       const localDesc = local ? (local.desc || '') : '';
       const remoteDesc = rec.desc || '';
-      const contentDiffers = localDesc !== remoteDesc || (local && (local.title || '') !== (rec.title || ''));
+      const localHasCover = !!(local && (local.cover instanceof Blob || local.coverUrl));
+      const remoteHasCover = !!(rec.cover || rec.coverUrl);
+      const contentDiffers = localDesc !== remoteDesc
+        || (local && (local.title || '') !== (rec.title || ''))
+        || localHasCover !== remoteHasCover;
       if (local && !contentDiffers && localTs >= remoteTs) continue;
 
       const merged = {
@@ -3753,6 +3877,8 @@
         desc: rec.desc || '',
         palette: rec.palette != null ? rec.palette : null,
         cover: null,
+        // 新服务端：封面是 /covers/<id> 地址，不再塞 base64
+        coverUrl: (typeof rec.coverUrl === 'string' && rec.coverUrl) ? rec.coverUrl : null,
         updatedAt: remoteTs,
       };
       if (rec.cover) {
@@ -3761,10 +3887,11 @@
           const bytes = new Uint8Array(bin.length);
           for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
           merged.cover = new Blob([bytes], { type: rec.coverType || 'image/png' });
+          merged.coverUrl = null;   // 老服务端给了 base64 就用它
         } catch { /* 封面解码失败就跳过 */ }
       }
 
-      const empty = !merged.title && !merged.desc && merged.palette == null && !merged.cover;
+      const empty = !merged.title && !merged.desc && merged.palette == null && !merged.cover && !merged.coverUrl;
       if (empty) await dbDelete('meta', bookId).catch(() => {});
       else await dbPut('meta', merged).catch(() => {});
 
@@ -3774,11 +3901,7 @@
         if (merged.title) book.title = merged.title;
         if (merged.desc) book.desc = merged.desc;
         if (merged.palette != null) book.palette = merged.palette;
-        if (merged.cover instanceof Blob) {
-          if (book.userCoverUrl) URL.revokeObjectURL(book.userCoverUrl);
-          book.userCover = merged.cover;
-          book.userCoverUrl = URL.createObjectURL(merged.cover);
-        }
+        applyCoverToBook(book, merged);
       }
       changed++;
     }
@@ -3788,6 +3911,32 @@
       if (state.bookView) renderBookView(state.bookView);
     }
     return changed;
+  }
+
+  /* ================= 首屏 bootstrap（v2） ================= */
+
+  const BOOT_API = 'cgi-ts/bootstrap';
+  let bootstrapSupported = null;   // null = 还没探测
+
+  /* 一次请求拿到首屏要的小数据：指纹 + 进度 + 合集 + 暂停记录 + 布局。
+     老服务端没有这个接口（404），或者返回的不是这个结构，就返回 null，
+     调用方退回逐个拉取，行为与现在完全一致。 */
+  async function fetchBootstrap() {
+    if (bootstrapSupported === false) return null;
+    try {
+      const res = await fetch(BOOT_API, { cache: 'no-cache' });
+      if (!res.ok) { bootstrapSupported = false; return null; }
+      const data = await res.json();
+      if (!data || data.ok !== true || !data.versions || !data.progress) {
+        bootstrapSupported = false;
+        return null;
+      }
+      bootstrapSupported = true;
+      return data;
+    } catch {
+      bootstrapSupported = false;
+      return null;
+    }
   }
 
   /* ================= 暂停记录云同步 ================= */
@@ -3845,7 +3994,7 @@
   }
 
   async function fetchPauseMarksRemote() {
-    const res = await fetch(PAUSEMARKS_API + '?t=' + Date.now(), { cache: 'no-store' });
+    const res = await fetch(PAUSEMARKS_API, { cache: 'no-cache' });
     if (!res.ok) return null;
     const data = await res.json();
     if (!data || data.ok !== true) return null;
@@ -3908,8 +4057,17 @@
   }
 
   // 启动时从服务器拉取暂停记录，合并到本地
-  async function pullServerPauseMarks() {
-    const remote = await fetchPauseMarksRemote().catch(() => null);
+  async function pullServerPauseMarks(prefetched) {
+    let remote = null;
+    if (prefetched && typeof prefetched === 'object') {
+      // bootstrap 里已经带了暂停记录
+      remote = {
+        items: Array.isArray(prefetched.items) ? prefetched.items : [],
+        removed: (prefetched.removed && typeof prefetched.removed === 'object') ? prefetched.removed : {},
+      };
+    } else {
+      remote = await fetchPauseMarksRemote().catch(() => null);
+    }
     if (!remote) return 0;
     return mergePauseMarks(remote);
   }
@@ -5570,20 +5728,35 @@
     if (!lastUser || lastUser !== state.user) await clearUserCaches();
     localStorage.setItem('tingshu.user', state.user);
 
-    await loadUserLayout();
+    // bootstrap（进度/合集/暂停记录/布局）与书库索引互不依赖，并行拉
+    const [boot, netBooks] = await Promise.all([fetchBootstrap(), loadServerLibrary()]);
+
+    await loadUserLayout(boot ? boot.layout : null);
 
     // 服务器书库优先；连不上时保留本机文件夹模式
-    const netBooks = await loadServerLibrary();
     if (netBooks) {
       state.pendingHandle = null;
       await setLibrary(netBooks);
     }
 
-    // 从路由器拉一次进度 + 合集 + 书籍元数据，多端同步
-    await pullServerProgress();
-    await pullServerCollections();
-    await pullServerMeta();
-    await pullServerPauseMarks();
+    // 从路由器拉一次进度 + 合集 + 书籍元数据 + 暂停记录，多端同步。
+    // 新服务端有 bootstrap：进度/合集/暂停记录一次拿齐，只剩 meta 单独拉（带 ETag）；
+    // 老服务端没有 bootstrap，就退回四个请求并行。
+    if (boot) {
+      await Promise.all([
+        pullServerProgress(boot.progress),
+        pullServerCollections({ ok: true, data: boot.collections }),
+        pullServerPauseMarks(boot.pausemarks),
+        pullServerMeta(),
+      ]);
+    } else {
+      await Promise.all([
+        pullServerProgress(),
+        pullServerCollections(),
+        pullServerMeta(),
+        pullServerPauseMarks(),
+      ]);
+    }
 
     applyTheme();
     applyLayout();

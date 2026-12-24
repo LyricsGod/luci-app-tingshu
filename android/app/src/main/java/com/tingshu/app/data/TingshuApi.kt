@@ -32,6 +32,9 @@ class TingshuApi(
     private val cache: CacheStore? = null,
 ) {
 
+    /** 记住每个服务端地址的 v2 能力探测结果，避免每次保存都探一次。 */
+    private val v2Support = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
     /**
      * 统一的取数入口：
      *  - cacheOnly = true：只读本地缓存，没有就返回 null（用于「先渲染旧数据」）
@@ -240,7 +243,9 @@ class TingshuApi(
 
     suspend fun fetchMeta(base: String, cacheOnly: Boolean = false): Map<String, MetaRecord> = withContext(Dispatchers.IO) {
         val text = loadText(CacheStore.metaKey(base), cacheOnly) {
-            request("${base}cgi-ts/meta?t=${System.currentTimeMillis()}", timeoutMs = 20000)
+            // format=2：新服务端不返回封面 base64，只给 coverUrl；
+            // 老服务端会忽略这个参数、照旧返回 base64，下面的解析两种形状都认。
+            request("${base}cgi-ts/meta?format=2&t=${System.currentTimeMillis()}", timeoutMs = 20000)
         } ?: return@withContext emptyMap()
         val json = JSONObject(text)
         if (!json.optBoolean("ok")) return@withContext emptyMap()
@@ -259,9 +264,36 @@ class TingshuApi(
                 coverBase64 = o.optString("cover").ifBlank { null },
                 coverType = o.optString("coverType").ifBlank { null },
                 updatedAt = o.optLong("updatedAt"),
+                coverUrl = o.optString("coverUrl").ifBlank { null },
             )
         }
         out
+    }
+
+    /**
+     * 新服务端（tingshu-server）才有 bootstrap 和 v2 写入接口。
+     * 探测一次并记住结果：老服务端没有 bootstrap，返回的结构也不对。
+     */
+    suspend fun supportsV2(base: String): Boolean = withContext(Dispatchers.IO) {
+        val cached = v2Support[base]
+        if (cached != null) return@withContext cached
+        val ok = runCatching {
+            val text = request("${base}cgi-ts/bootstrap?t=${System.currentTimeMillis()}", timeoutMs = 8000)
+            val o = JSONObject(text)
+            o.optBoolean("ok") && o.has("versions") && o.has("progress")
+        }.getOrDefault(false)
+        v2Support[base] = ok
+        ok
+    }
+
+    /** v2：自定义封面是 /covers/<id> 静态文件，下载原始字节。 */
+    suspend fun fetchCoverBytes(base: String, coverUrl: String): ByteArray? = withContext(Dispatchers.IO) {
+        val url = if (coverUrl.startsWith("http://") || coverUrl.startsWith("https://")) {
+            coverUrl
+        } else {
+            base.trimEnd('/') + "/" + coverUrl.trimStart('/')
+        }
+        runCatching { requestBytes(url, timeoutMs = 20000) }.getOrNull()
     }
 
     /**
@@ -449,6 +481,14 @@ class TingshuApi(
             JSONObject(text).optBoolean("ok")
         }
 
+    /**
+     * 写一本书的元数据。
+     *
+     * 新服务端（[supportsV2]）：封面用 PUT covers/<hex> 传二进制，文本用 POST meta?format=2，
+     * 改个书名不用再传一遍封面。老服务端：整包 POST，封面走 base64。
+     *
+     * coverIntent 缺省时按老语义推断：有封面字节 = 换封面，没有 = 清空封面。
+     */
     suspend fun pushMeta(
         base: String,
         bookId: String,
@@ -457,7 +497,45 @@ class TingshuApi(
         palette: Int?,
         coverBytes: ByteArray?,
         coverType: String?,
+        coverIntent: CoverIntent =
+            if (coverBytes != null && coverBytes.isNotEmpty()) CoverIntent.SET else CoverIntent.CLEAR,
     ): Boolean = withContext(Dispatchers.IO) {
+        val hex = Hex.encode(bookId)
+        val now = System.currentTimeMillis()
+
+        if (supportsV2(base)) {
+            if (coverIntent == CoverIntent.SET) {
+                val bytes = coverBytes
+                if (bytes == null || bytes.isEmpty()) return@withContext false
+                val putText = request(
+                    url = "${base}covers/$hex",
+                    method = "PUT",
+                    body = bytes,
+                    contentType = coverType?.takeIf { it.isNotBlank() } ?: "image/jpeg",
+                    timeoutMs = 20000,
+                )
+                if (!JSONObject(putText).optBoolean("ok")) return@withContext false
+            }
+
+            val v2 = JSONObject()
+                .put("id", hex)
+                .put("title", title)
+                .put("desc", description)
+                .put("palette", palette ?: JSONObject.NULL)
+                .put("updatedAt", now)
+            if (coverIntent == CoverIntent.CLEAR) v2.put("coverAction", "clear")
+
+            val v2Text = request(
+                url = "${base}cgi-ts/meta?format=2",
+                method = "POST",
+                body = v2.toString().toByteArray(Charsets.UTF_8),
+                contentType = "application/json",
+                timeoutMs = 20000,
+            )
+            return@withContext JSONObject(v2Text).optBoolean("ok")
+        }
+
+        // ---- 老服务端：整包 POST，封面走 base64 ----
         val cover = if (coverBytes != null && coverBytes.isNotEmpty()) {
             // java.util.Base64 在 Android 8.0+ 可用，也方便在 JVM 单元测试里跑
             java.util.Base64.getEncoder().encodeToString(coverBytes)
@@ -465,13 +543,13 @@ class TingshuApi(
             ""
         }
         val payload = JSONObject()
-            .put("id", Hex.encode(bookId))
+            .put("id", hex)
             .put("title", title)
             .put("desc", description)
             .put("palette", palette ?: JSONObject.NULL)
             .put("cover", cover)
             .put("coverType", if (cover.isNotEmpty()) coverType.orEmpty() else "")
-            .put("updatedAt", System.currentTimeMillis())
+            .put("updatedAt", now)
 
         val text = request(
             url = base + "cgi-ts/meta",
@@ -591,6 +669,25 @@ class TingshuApi(
             return text
         } catch (t: Throwable) {
             Log.w(TAG, "$method ${shortUrl(url)} 失败(${elapsedMs(startedAt)}ms): ${t.javaClass.simpleName} ${t.message}")
+            throw t
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** 取二进制响应（封面等）；非 2xx 抛 [ApiException]。 */
+    private fun requestBytes(url: String, timeoutMs: Int = 12000): ByteArray {
+        val startedAt = System.nanoTime()
+        val conn = openConnection(url, "GET", timeoutMs, timeoutMs * 2)
+        try {
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
+            if (code !in 200..299) throw ApiException(code, "HTTP $code")
+            logDone("GET", url, bytes.size, startedAt)
+            return bytes
+        } catch (t: Throwable) {
+            Log.w(TAG, "GET ${shortUrl(url)} 失败(${elapsedMs(startedAt)}ms): ${t.javaClass.simpleName} ${t.message}")
             throw t
         } finally {
             conn.disconnect()

@@ -44,7 +44,9 @@ class LibraryRepository(
 
         val text = libraryJob.await()
         val raw = api.parseLibrary(text)
-        val snapshot = assemble(base, raw, metaJob.await(), collectionsJob.await(), "网络")
+        val meta = metaJob.await()
+        ensureRemoteCovers(base, meta, download = true)
+        val snapshot = assemble(base, raw, meta, collectionsJob.await(), "网络")
 
         // 快照写入只跟 library 指纹绑定：内容没变就不重写，避免每次启动都做一次大文件 IO。
         // meta 的变化由 metaSha 单独判断（书名/封面改了 library.json 不会变）。
@@ -117,6 +119,7 @@ class LibraryRepository(
     suspend fun loadCached(base: String): LibrarySnapshot? = coroutineScope {
         val raw = api.fetchLibraryCached(base) ?: return@coroutineScope null
         val meta = api.fetchMeta(base, cacheOnly = true)
+        ensureRemoteCovers(base, meta, download = false)
         val collections = api.fetchCollections(base, cacheOnly = true).takeIf { it.isNotEmpty() }
         assemble(base, raw, meta, collections, "缓存")
     }
@@ -152,6 +155,25 @@ class LibraryRepository(
             .onFailure { Log.w(TAG, "collections 拉取失败: ${it.javaClass.simpleName} ${it.message}") }
             .getOrNull()
 
+    /**
+     * v2：自定义封面是服务端地址（/covers/<id>），先下载进本地封面库，
+     * 之后的显示、离线、再次保存都沿用现有 coverFile 流程。
+     * download = false 时只用已经落盘的封面（离线兜底路径不发网络请求）。
+     */
+    private suspend fun ensureRemoteCovers(base: String, meta: Map<String, MetaRecord>, download: Boolean) {
+        for ((hex, m) in meta) {
+            val url = m.coverUrl ?: continue
+            if (m.coverBase64?.isNotBlank() == true) continue
+            if (covers.file(hex) != null && covers.sourceOf(hex) == url) continue
+            if (!download) continue
+            val bytes = runCatching { api.fetchCoverBytes(base, url) }
+                .onFailure { Log.w(TAG, "封面下载失败: ${it.javaClass.simpleName} ${it.message}") }
+                .getOrNull() ?: continue
+            if (bytes.isEmpty()) continue
+            if (covers.saveRaw(hex, bytes) != null) covers.markSource(hex, url)
+        }
+    }
+
     private fun toBook(base: String, raw: TingshuApi.RawBook, meta: Map<String, MetaRecord>): Book? {
         val id = "net:" + raw.id
         val hex = Hex.encode(id)
@@ -163,12 +185,16 @@ class LibraryRepository(
             .map { Track(cleanTrackTitle(it.title), it.path, Urls.media(base, it.path)) }
         if (tracks.isEmpty()) return null
 
-        val coverFile = m?.coverBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
-            covers.save(hex, b64).also {
+        val coverB64 = m?.coverBase64?.takeIf { it.isNotBlank() }
+        val coverFile = when {
+            coverB64 != null -> covers.save(hex, coverB64).also {
                 if (it == null) {
-                    Log.w(TAG, "自定义封面解码/落盘失败: ${raw.title} (${b64.length} 字符)")
+                    Log.w(TAG, "自定义封面解码/落盘失败: ${raw.title} (${coverB64.length} 字符)")
                 }
             }
+            // v2：封面是服务端地址，已由 ensureRemoteCovers 下载到本地封面库
+            m?.coverUrl != null -> covers.file(hex)
+            else -> null
         }
         val folderCover = raw.cover?.takeIf { it.isNotBlank() }?.let { Urls.media(base, it) }
 

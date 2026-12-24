@@ -11,6 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
+const { installFakeIDB } = require('./helpers/fake-idb.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
@@ -26,62 +27,6 @@ const dom = new JSDOM(html, {
 });
 const w = dom.window;
 w.addEventListener('error', (e) => errors.push('window.error: ' + ((e.error && e.error.message) || e.message)));
-
-/* ---------------- 极简 IndexedDB ----------------
-   jsdom 不带 IndexedDB，而 app.js 的进度/设置都走它。
-   这里按用到的 API 做内存实现，让持久化路径也真正被执行。 */
-function installFakeIDB(win) {
-  const stores = new Map();
-
-  const later = (fn) => {
-    const req = {};
-    setTimeout(() => {
-      try {
-        req.result = fn();
-        if (req.onsuccess) req.onsuccess();
-      } catch (err) {
-        req.error = err;
-        if (req.onerror) req.onerror();
-      }
-    }, 0);
-    return req;
-  };
-
-  const storeApi = (name) => {
-    const bucket = () => stores.get(name);
-    return {
-      get: (key) => later(() => bucket().data.get(key)),
-      getAll: () => later(() => Array.from(bucket().data.values())),
-      put: (value, key) => later(() => {
-        const k = key !== undefined ? key : (bucket().keyPath ? value[bucket().keyPath] : undefined);
-        bucket().data.set(k, value);
-        return k;
-      }),
-      delete: (key) => later(() => { bucket().data.delete(key); }),
-      clear: () => later(() => { bucket().data.clear(); }),
-    };
-  };
-
-  win.indexedDB = {
-    open() {
-      const db = {
-        objectStoreNames: { contains: (n) => stores.has(n) },
-        createObjectStore: (n, opt) => {
-          stores.set(n, { keyPath: opt && opt.keyPath, data: new Map() });
-        },
-        transaction: (n) => ({ objectStore: () => storeApi(n) }),
-        close() {},
-      };
-      const req = {};
-      setTimeout(() => {
-        req.result = db;
-        if (req.onupgradeneeded) req.onupgradeneeded();
-        if (req.onsuccess) req.onsuccess();
-      }, 0);
-      return req;
-    },
-  };
-}
 
 installFakeIDB(w);
 
@@ -123,7 +68,18 @@ const routes = {
     ok: true,
     data: [{ id: 'c1', name: '科幻', bookIds: ['net:santi'], createdAt: 1, updatedAt: 1 }],
   },
-  'cgi-ts/meta': { ok: true, items: {} },
+  // 老格式：封面是 base64；标题 / 简介留空，避免动到书名断言
+  'cgi-ts/meta': {
+    ok: true,
+    items: {
+      [hex('net:ming')]: {
+        title: '', desc: '', palette: null,
+        cover: Buffer.from('legacy-cover-bytes').toString('base64'),
+        coverType: 'image/jpeg',
+        updatedAt: 1700000000000,
+      },
+    },
+  },
   'cgi-ts/pausemarks': { ok: true, items: [] },
   'cgi-ts/backup': {
     ok: true, users: ['liuyu', 'test'], booksDir: '/mnt/audiobooks', freeKb: 1024000,
@@ -135,6 +91,8 @@ const routes = {
 /* 记录推送出去的请求体，用来核对数据字段（例如暂停记录的来源标记） */
 const pushedBodies = [];
 const progressPushes = [];
+const metaPushes = [];
+const metaPushUrls = [];
 const requests = [];
 
 w.fetch = (input, init) => {
@@ -145,6 +103,10 @@ w.fetch = (input, init) => {
   }
   if (init && init.body && typeof init.body === 'string' && url.includes('cgi-ts/progress')) {
     progressPushes.push(init.body);
+  }
+  if (init && init.body && typeof init.body === 'string' && url.includes('cgi-ts/meta')) {
+    metaPushUrls.push(url);
+    try { metaPushes.push(JSON.parse(init.body)); } catch { /* 忽略 */ }
   }
   const key = Object.keys(routes).find((k) => url.startsWith(k));
   const body = key ? routes[key] : { ok: true };
@@ -364,6 +326,28 @@ const check = (name, cond) => results.push([cond ? 'PASS' : 'FAIL', name]);
 
   click($('#backBtn'));
   check('返回书架', $('#bookView').hidden && !$('#libraryView').hidden);
+
+  /* ---- 旧服务端（没有 bootstrap / v2）：保存时必须把封面 base64 一起带上 ---- */
+  const legacyCard = $$('.book-card').find((c) => c.dataset.id === 'net:ming');
+  const legacyImg = legacyCard && legacyCard.querySelector('.book-cover img');
+  check('老格式封面显示为本地 blob', !!legacyImg && String(legacyImg.getAttribute('src')).startsWith('blob:'));
+
+  const metaBefore = metaPushes.length;
+  click(legacyCard.querySelector('.card-edit'));
+  await new Promise((r) => setTimeout(r, 150));
+  check('旧服务端下编辑器打开', !$('#editSheet').hidden);
+  $('#editDesc').value = '旧服务端保存';
+  click($('#editSave'));
+  await new Promise((r) => setTimeout(r, 400));
+
+  const legacyPushed = metaPushes.slice(metaBefore);
+  check('旧服务端保存推送了元数据', legacyPushed.length === 1);
+  check('旧服务端走整包 POST（不带 format=2）',
+    metaPushUrls[metaPushUrls.length - 1] === 'cgi-ts/meta');
+  check('旧服务端推送带上了封面 base64',
+    typeof (legacyPushed[0] || {}).cover === 'string' && legacyPushed[0].cover.length > 0);
+  check('旧服务端推送的封面类型正确', (legacyPushed[0] || {}).coverType === 'image/jpeg');
+  check('旧服务端推送的简介正确', (legacyPushed[0] || {}).desc === '旧服务端保存');
 
   /* ---- 顶栏刷新按钮：重新拉书库 + 暂停记录 ---- */
   check('顶栏有刷新按钮', !!$('#refreshBtn'));
