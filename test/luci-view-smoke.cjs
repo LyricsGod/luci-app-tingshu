@@ -78,7 +78,7 @@ function makeEnv(opts) {
   const fsMock = {
     stat: (p) => (opts.hasBinary ? Promise.resolve({ type: 'file', size: 1234 }) : Promise.reject(new Error('ENOENT'))),
     exec: (p, args) => {
-      if (args && args[0] === 'ctl' && args[1] === 'ping') {
+      if (p === '/usr/lib/tingshu/scanjob.sh' && args && args[0] === 'ping') {
         return opts.alive ? Promise.resolve({ code: 0, stdout: '{"ok":true}' })
                           : Promise.resolve({ code: 1, stdout: '' });
       }

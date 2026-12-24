@@ -19,7 +19,9 @@ return view.extend({
 			if (!st)
 				return;
 
-			return fs.exec('/usr/bin/tingshu-server', [ 'ctl', 'ping' ]).then(function(res) {
+			/* 走 scanjob.sh ping：这个路径已经在 rpcd ACL 里；
+			   直接 exec /usr/bin/tingshu-server 会被 ACL 拒绝，状态永远显示未响应。 */
+			return fs.exec('/usr/lib/tingshu/scanjob.sh', [ 'ping' ]).then(function(res) {
 				self.serverAlive = !!(res && res.code === 0);
 			}).catch(function() {
 				self.serverAlive = false;

@@ -22,6 +22,19 @@ LEGACY=${TINGSHU_SCANJOB_LEGACY:-/usr/lib/tingshu/scanjob-legacy.sh}
 action="${1:-status}"
 n="${2:-}"
 
+# LuCI 状态探测用：新服务在跑就返回 0 + {"ok":true}，否则返回 1。
+# 走这个脚本而不是直接 exec 二进制，是因为 rpcd ACL 只放行这个路径。
+if [ "$action" = "ping" ]; then
+	if [ -x "$SERVER_BIN" ] && [ -S "$CTL_SOCKET" ]; then
+		if "$SERVER_BIN" ctl --socket "$CTL_SOCKET" ping >/dev/null 2>&1; then
+			printf '{"ok":true}\n'
+			exit 0
+		fi
+	fi
+	printf '{"ok":false,"error":"new server not running"}\n'
+	exit 1
+fi
+
 if [ -x "$SERVER_BIN" ] && [ -S "$CTL_SOCKET" ]; then
 	if "$SERVER_BIN" ctl --socket "$CTL_SOCKET" ping >/dev/null 2>&1; then
 		if [ -n "$n" ]; then
