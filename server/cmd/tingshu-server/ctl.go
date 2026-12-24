@@ -99,10 +99,18 @@ func statusRunning(body []byte) bool {
 }
 
 // runCtl 是 `tingshu-server ctl ...` 子命令，直接把服务返回的 JSON 打到 stdout。
+// defaultCtlSocket 返回默认控制 socket。注意必须先 Derive()：
+// Default() 里的 CtlSocket 是空串，要靠 Derive 从 RunDir 拼出来。
+func defaultCtlSocket() string {
+	cfg := config.Default()
+	cfg.Derive()
+	return cfg.CtlSocket
+}
+
 func runCtl(args []string) int {
 	socket := os.Getenv("TINGSHU_CTL_SOCKET")
 	if socket == "" {
-		socket = config.Default().CtlSocket
+		socket = defaultCtlSocket()
 	}
 	for len(args) > 0 && (args[0] == "--socket" || args[0] == "-socket") {
 		if len(args) < 2 {
